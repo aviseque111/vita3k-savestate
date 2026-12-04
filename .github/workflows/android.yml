@@ -1,0 +1,98 @@
+name: android-build
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+env:
+  SCCACHE_GHA_ENABLED: "true"
+jobs:
+  android:
+    name: Android (Vita3K+ with save states)
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Restore native dependency cache
+        uses: actions/cache@v5
+        with:
+          path: |
+            /usr/local/share/vcpkg/installed
+            /usr/local/share/vcpkg/packages
+          key: cache-android-native-${{ hashFiles('CMakeLists.txt', 'cmake/**', '.ci/**', 'android/app/build.gradle', 'vcpkg.json') }}
+          restore-keys: |
+            cache-android-native-
+
+      - name: Set up Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          add-job-summary: on-failure
+          cache-provider: basic
+          validate-wrappers: false
+
+      - name: Put the preinstalled Android SDK tools on PATH
+        run: |
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "$SDK/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          ls "$SDK" || true
+
+      - name: Set up Android build environment
+        env:
+          VCPKG_ROOT: /usr/local/share/vcpkg
+        run: bash ./.ci/setup-android.sh
+
+      - uses: hendrikmuhs/ccache-action@v1.2.23
+
+      - name: Compute artifact paths
+        shell: bash
+        run: |
+          echo "ARTIFACT_DIR=artifacts/vita3k-savestate-android" >> "$GITHUB_ENV"
+
+      - name: Add the files the upstream CI forgets (trophy icons, stencil shader)
+        shell: bash
+        run: |
+          mkdir -p android/app/assets
+          rm -rf android/app/assets/icons
+          cp -r vita3k/icons android/app/assets/icons
+          if sudo apt-get install -y -q glslang-tools >/dev/null 2>&1 || (sudo apt-get update -q >/dev/null 2>&1 && sudo apt-get install -y -q glslang-tools >/dev/null 2>&1); then
+            (cd vita3k/shaders-builtin/vulkan && glslangValidator -V stencil_upload.comp -o stencil_upload.comp.spv) \
+              && echo "stencil_upload.comp.spv built" || echo "WARNING: stencil shader not built"
+          else
+            echo "WARNING: glslang not available, stencil shader not built"
+          fi
+
+      - name: Build Android target
+        env:
+          SIGNING_STORE_PATH: ${{ github.workspace }}/.ci/savestate.jks
+          SIGNING_STORE_PASSWORD: vita3kss
+          SIGNING_KEY_ALIAS: vita3kss
+          SIGNING_KEY_PASSWORD: vita3kss
+          VCPKG_ROOT: /usr/local/share/vcpkg
+          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_HOME }}
+        run: bash ./.ci/build-android.sh "${{ env.ARTIFACT_DIR }}"
+
+      - name: Print ccache statistics
+        run: ccache -s
+
+      - name: Name the file
+        run: cp "${{ env.ARTIFACT_DIR }}/app.apk" Vita3K-Plus-SaveState.apk
+
+      - name: Publish the APK
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Vita3K+ build ${{ github.run_number }}
+          files: Vita3K-Plus-SaveState.apk
